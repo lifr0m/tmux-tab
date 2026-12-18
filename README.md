@@ -56,6 +56,7 @@ The last command deletes saved sessions and all window logs.
 | `tab kill NAME` | close a session |
 | `tab log NAME[:N]` | view a window's log with search (`\| grep` works too) |
 | `tab save NAME[:N] FILE` | save a window's full log to a file |
+| `tab delay NAME[:N] TIME` | after a reboot, start window N's command TIME later (`30`, `30s`, `2m`, `1h`; `0` = off) |
 | `tab install` / `tab uninstall` | enable / disable start on boot |
 
 `tab` with no arguments only prints help.
@@ -71,6 +72,7 @@ The last command deletes saved sessions and all window logs.
 | `x` | kill window |
 | `[` | view the window's log, search |
 | `]` | save the log to a file |
+| `t` | start delay after a reboot for this window |
 | `w` | list all sessions and windows |
 | `(` / `)` | previous / next session |
 | `$` | rename session |
@@ -88,6 +90,14 @@ In the log viewer: `/` search, `n` next match, `F` follow new lines, `q` quit.
 All sessions and windows come back in the same directories, with the old output visible.
 A command is started again **only if it was running at shutdown**: if it was stopped with
 Ctrl+C or had exited by itself, it is not restarted.
+
+### Start delay
+
+Each window can have its own delay: `Ctrl+X t` inside the window, or `tab delay web:1 2m`.
+After a reboot the window comes back at once, shows `starting in 2m: …`, and types the command
+when the time is up. Press Ctrl+C in the window during the wait to cancel the start.
+`tab ls` shows the delay next to each window. The delay is saved with the window and applies
+to every reboot until you set it to `0`.
 
 Without `tab install`, everything works until the reboot; after it, the first `tab` command
 starts the server and restores everything.

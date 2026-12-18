@@ -190,7 +190,11 @@ fn print_windows(s: &Value, numbered_from: Option<usize>) {
         let num = numbered_from.map(|n| format!("{:>3}) ", n + k)).unwrap_or_default();
         let name = win["name"].as_str().unwrap_or("");
         let pad = " ".repeat(w.saturating_sub(name.chars().count()));
-        println!("  {num}{mark}{}: {name}{pad}  {cmd}  \x1b[2m{}\x1b[0m", win["index"], short_path(win["cwd"].as_str().unwrap_or("")));
+        let delay = match win["delay"].as_u64().unwrap_or(0) {
+            0 => String::new(),
+            d => format!("  \x1b[36m(after reboot: start in {})\x1b[0m", fmt_delay(d)),
+        };
+        println!("  {num}{mark}{}: {name}{pad}  {cmd}  \x1b[2m{}\x1b[0m{delay}", win["index"], short_path(win["cwd"].as_str().unwrap_or("")));
     }
 }
 
@@ -247,6 +251,33 @@ pub fn cmd_save(spec: &str, file: &str) -> i32 {
     match window_dir(spec).and_then(|(_, dir)| save_log(&dir, file)) {
         Ok(msg) => {
             println!("{msg}");
+            0
+        }
+        Err(e) => fail(e),
+    }
+}
+
+pub fn cmd_delay(spec: &str, value: &str) -> i32 {
+    let Some(secs) = parse_delay(value) else {
+        return fail(format!("bad delay \"{value}\": use seconds, or 30s, 2m, 1h; 0 = no delay"));
+    };
+    let (name, idx) = match spec.rsplit_once(':') {
+        Some((n, i)) => match i.parse::<u64>() {
+            Ok(i) => (n, Some(i)),
+            Err(_) => return fail(format!("window number \"{i}\" is not a number")),
+        },
+        None => (spec, None),
+    };
+    if let Err(e) = ensure_server() {
+        return fail(e);
+    }
+    match request(json!({"op": "set_delay", "name": name, "index": idx, "seconds": secs})) {
+        Ok(_) if secs == 0 => {
+            println!("{spec}: after a reboot the command starts right away.");
+            0
+        }
+        Ok(_) => {
+            println!("{spec}: after a reboot the command starts {} later.", fmt_delay(secs));
             0
         }
         Err(e) => fail(e),
@@ -604,7 +635,7 @@ fn neighbor_session(current: &str, step: isize) -> Option<String> {
     (names[j] != current).then(|| names[j].clone())
 }
 
-const KEYS_HINT: &str = "c new  n/p next/prev  0-9 select  l last  , rename  x kill  [ log  ] save log  w list  ( ) session  $ rename session  d detach";
+const KEYS_HINT: &str = "c new  n/p next/prev  0-9 select  l last  , rename  x kill  [ log  ] save log  t start delay  w list  ( ) session  $ rename session  d detach";
 
 fn show_and_wait(cx: &Ctx, text: &str, ms: u64) {
     draw_bar(text);
@@ -638,6 +669,20 @@ fn on_key(cx: &Ctx, key: Option<char>, session: &str) -> Option<End> {
                 ctrl(&cx.wr, json!({"op": "rename_session", "name": n}));
             }
             release(&cx.st, &cx.wr);
+        }
+        't' | 'е' => {
+            let cur = fmt_delay(win["delay"].as_u64().unwrap_or(0));
+            match bar_input("(start delay after reboot: 30s, 2m, 1h; 0 = none) ", &cur) {
+                Some(v) => match parse_delay(&v) {
+                    Some(secs) => {
+                        ctrl(&cx.wr, json!({"op": "set_delay", "seconds": secs}));
+                        let msg = if secs == 0 { "Start delay off".to_string() } else { format!("After a reboot this window's command starts {} later", fmt_delay(secs)) };
+                        show_and_wait(cx, &msg, 1500);
+                    }
+                    None => show_and_wait(cx, &format!("Bad delay \"{v}\": use 30s, 2m, 1h or 0"), 1800),
+                },
+                None => release(&cx.st, &cx.wr),
+            }
         }
         'x' | 'ч' | '&' | '?' => {
             if bar_confirm(&format!("kill window {} ({})?", win["index"], win["name"].as_str().unwrap_or(""))) {

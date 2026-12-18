@@ -91,6 +91,27 @@ pub fn write_fd(fd: i32, mut data: &[u8]) {
     }
 }
 
+/// "30", "30s", "2m", "1h" → seconds.
+pub fn parse_delay(s: &str) -> Option<u64> {
+    let s = s.trim().to_lowercase();
+    let (num, mul) = match s.chars().last()? {
+        's' => (&s[..s.len() - 1], 1),
+        'm' => (&s[..s.len() - 1], 60),
+        'h' => (&s[..s.len() - 1], 3600),
+        _ => (&s[..], 1),
+    };
+    num.trim().parse::<u64>().ok().map(|n| n * mul)
+}
+
+pub fn fmt_delay(secs: u64) -> String {
+    match secs {
+        0 => "0s".into(),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
 pub fn now(fmt: &str) -> String {
     unsafe {
         let t = libc::time(std::ptr::null_mut());

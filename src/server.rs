@@ -42,6 +42,9 @@ struct Window {
     cwd: String,
     cmd: String,
     pending: Option<String>, // command being restored after a reboot
+    delay: u64,              // seconds to wait after a reboot before starting the command
+    waiting: bool,           // counting down that delay right now
+    cancel: bool,            // Ctrl+C pressed during the countdown
     writer: Arc<File>,
     child: Option<Child>,
     pid: i32,
@@ -172,7 +175,7 @@ impl Server {
         id
     }
 
-    fn spawn_window(&mut self, sh: &Shared, sid: u64, id: Option<u64>, cwd: &str, restore: Option<String>, name: Option<String>) -> io::Result<u64> {
+    fn spawn_window(&mut self, sh: &Shared, sid: u64, id: Option<u64>, cwd: &str, restore: Option<String>, name: Option<String>, delay: u64) -> io::Result<u64> {
         let si = self.session_idx(sid).ok_or_else(|| io::Error::other("no such session"))?;
         let id = id.unwrap_or_else(|| {
             let i = self.next_id;
@@ -211,7 +214,7 @@ impl Server {
         parser.process(&log_tail(&logpath, 48 * 1024)); // show what was there before the reboot
         let mut w = Window {
             id, named: name.is_some(), name: name.unwrap_or_else(|| "bash".into()), cwd, cmd: String::new(),
-            pending: restore.clone(), writer: Arc::new(master), child: Some(child), pid, parser,
+            pending: restore.clone(), delay, waiting: false, cancel: false, writer: Arc::new(master), child: Some(child), pid, parser,
             log: LogWriter::open(&logpath)?, dir: dir.clone(),
         };
         let stamp = now("%Y-%m-%d %H:%M:%S");
@@ -249,6 +252,39 @@ impl Server {
                 while !dir.join("cwd").exists() && t.elapsed() < Duration::from_secs(30) {
                     thread::sleep(Duration::from_millis(200)); // wait for the first bash prompt
                 }
+                let delay = lock(&sh2).windows.get(&id).map(|w| w.delay).unwrap_or(0);
+                if delay > 0 {
+                    {
+                        let mut s = lock(&sh2);
+                        s.window_note(id, &format!("── starting in {}: {c}  (Ctrl+C to cancel) ──", fmt_delay(delay)));
+                        if let Some(w) = s.windows.get_mut(&id) {
+                            w.waiting = true;
+                        }
+                    }
+                    let t = Instant::now();
+                    loop {
+                        thread::sleep(Duration::from_millis(200));
+                        let s = lock(&sh2);
+                        match s.windows.get(&id) {
+                            None => return,
+                            Some(w) if w.cancel => break,
+                            _ if t.elapsed() >= Duration::from_secs(delay) => break,
+                            _ => {}
+                        }
+                    }
+                    let mut s = lock(&sh2);
+                    let cancelled = s.windows.get(&id).is_some_and(|w| w.cancel);
+                    if let Some(w) = s.windows.get_mut(&id) {
+                        w.waiting = false;
+                    }
+                    if cancelled {
+                        s.window_note(id, "── start cancelled ──");
+                        if let Some(w) = s.windows.get_mut(&id) {
+                            w.pending = None;
+                        }
+                        return;
+                    }
+                }
                 let wr = lock(&sh2).windows.get(&id).map(|w| w.writer.clone());
                 if let Some(wr) = wr {
                     let _ = (&*wr).write_all(format!("{c}\n").as_bytes());
@@ -273,6 +309,24 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Print a dim service line into a window (and its log).
+    fn window_note(&mut self, id: u64, text: &str) {
+        if let Some(w) = self.windows.get_mut(&id) {
+            w.note(text);
+            self.on_output(id, b"");
+        }
+    }
+
+    fn set_delay(&mut self, id: u64, secs: u64) {
+        if let Some(w) = self.windows.get_mut(&id) {
+            w.delay = secs;
+        }
+        if let Some(si) = self.session_of_window(id) {
+            self.push_status(si);
+        }
+        self.save_state();
     }
 
     /// Ask for a new frame for every client of the session (`full` = redraw from scratch).
@@ -350,7 +404,7 @@ impl Server {
         let wins: Vec<Value> = s.windows.iter().enumerate().filter_map(|(i, id)| {
             let w = self.windows.get(id)?;
             Some(json!({"index": i, "id": w.id, "name": w.name, "cmd": w.pending.clone().unwrap_or_else(|| w.cmd.clone()),
-                        "cwd": w.cwd, "dir": w.dir, "active": *id == s.active}))
+                        "cwd": w.cwd, "dir": w.dir, "active": *id == s.active, "delay": w.delay}))
         }).collect();
         let clients = self.clients.values().filter(|c| c.session == s.id).count();
         json!({"name": s.name, "clients": clients, "windows": wins})
@@ -489,7 +543,7 @@ impl Server {
         let sessions: Vec<Value> = self.sessions.iter().map(|s| {
             let wins: Vec<Value> = s.windows.iter().filter_map(|id| self.windows.get(id)).map(|w| json!({
                 "id": w.id, "name": if w.named { Some(&w.name) } else { None }, "cwd": w.cwd,
-                "cmd": w.pending.clone().unwrap_or_else(|| w.cmd.clone()),
+                "cmd": w.pending.clone().unwrap_or_else(|| w.cmd.clone()), "delay": w.delay,
             })).collect();
             json!({"name": s.name, "active": s.windows.iter().position(|&x| x == s.active).unwrap_or(0), "windows": wins})
         }).collect();
@@ -519,7 +573,7 @@ impl Server {
                 self.next_id = self.next_id.max(id + 1);
                 let cmd = w["cmd"].as_str().unwrap_or("").trim().to_string();
                 let r = self.spawn_window(sh, sid, Some(id), w["cwd"].as_str().unwrap_or(""),
-                    (!cmd.is_empty()).then_some(cmd), w["name"].as_str().map(String::from));
+                    (!cmd.is_empty()).then_some(cmd), w["name"].as_str().map(String::from), w["delay"].as_u64().unwrap_or(0));
                 if let Err(e) = r {
                     eprintln!("tab: failed to restore window {id} of session {name}: {e}");
                 }
@@ -556,7 +610,7 @@ impl Server {
         match v["op"].as_str().unwrap_or("") {
             "new_window" => {
                 let cwd = self.windows.get(&active).map(|w| w.cwd.clone()).unwrap_or_else(home);
-                match self.spawn_window(sh, sid, None, &cwd, None, None) {
+                match self.spawn_window(sh, sid, None, &cwd, None, None, 0) {
                     Ok(_) => {
                         self.push_status(si);
                         self.save_state();
@@ -599,6 +653,7 @@ impl Server {
                 }
             }
             "kill_window" => self.kill_window(active),
+            "set_delay" => self.set_delay(active, v["seconds"].as_u64().unwrap_or(0)),
             "redraw" => self.clients.get_mut(&cid).unwrap().full = true,
             "redraw_status" => self.clients.get_mut(&cid).unwrap().last_status.clear(),
             "pause" => self.clients.get_mut(&cid).unwrap().paused = true,
@@ -645,6 +700,23 @@ fn handle_conn(sh: Shared, stream: UnixStream) {
                 None => reply(&mut wr, json!({"error": format!("no session \"{name}\"")})),
             }
         }
+        "set_delay" => {
+            let mut s = lock(&sh);
+            let id = s.find_session(&name).and_then(|si| {
+                let ss = &s.sessions[si];
+                match req["index"].as_u64() {
+                    Some(i) => ss.windows.get(i as usize).copied(),
+                    None => Some(ss.active),
+                }
+            });
+            match id {
+                Some(id) => {
+                    s.set_delay(id, req["seconds"].as_u64().unwrap_or(0));
+                    reply(&mut wr, json!({"ok": true}));
+                }
+                None => reply(&mut wr, json!({"error": format!("no such window: {name}")})),
+            }
+        }
         "new" | "attach" => attach(sh, wr, rd, &req),
         _ => reply(&mut wr, json!({"error": "unknown request"})),
     }
@@ -667,7 +739,7 @@ fn attach(sh: Shared, mut wr: UnixStream, mut rd: UnixStream, req: &Value) {
                 return reply(&mut wr, json!({"error": format!("session \"{name}\" already exists. Attach: tab attach {name}")}));
             }
             let sid = s.add_session(name, rows, cols);
-            if let Err(e) = s.spawn_window(&sh, sid, None, req["cwd"].as_str().unwrap_or(""), None, None) {
+            if let Err(e) = s.spawn_window(&sh, sid, None, req["cwd"].as_str().unwrap_or(""), None, None, 0) {
                 let i = s.session_idx(sid).unwrap();
                 s.sessions.remove(i);
                 return reply(&mut wr, json!({"error": format!("failed to start bash: {e}")}));
@@ -720,9 +792,14 @@ fn attach(sh: Shared, mut wr: UnixStream, mut rd: UnixStream, req: &Value) {
         match kind {
             INPUT => {
                 let w = {
-                    let s = lock(&sh);
-                    s.clients.get(&cid).and_then(|c| s.session_idx(c.session))
-                        .and_then(|si| s.windows.get(&s.sessions[si].active)).map(|w| w.writer.clone())
+                    let mut s = lock(&sh);
+                    let active = s.clients.get(&cid).and_then(|c| s.session_idx(c.session)).map(|si| s.sessions[si].active);
+                    active.and_then(|a| s.windows.get_mut(&a)).map(|w| {
+                        if w.waiting && data.contains(&3) {
+                            w.cancel = true; // Ctrl+C during the restart countdown
+                        }
+                        w.writer.clone()
+                    })
                 };
                 if let Some(w) = w {
                     let _ = (&*w).write_all(&data);
