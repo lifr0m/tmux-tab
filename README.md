@@ -1,10 +1,12 @@
-# tab — сессии и окна, которые переживают перезагрузку
+# tab — terminal sessions that survive a reboot
 
-Один бинарник на Rust. На сервере нужны только `bash` и `less`.
+A small tmux-like tool for servers: sessions with windows, a status line, Ctrl+X key bindings.
+Unlike tmux, it comes back by itself after a reboot, restarts the commands that were running
+at shutdown, and keeps a full log of every window on disk.
 
-## Установка
+Requires `bash` and `less` on the server.
 
-Нужен Rust (`rustup`). На сервере также нужны `bash` и `less`.
+## Install
 
 ```bash
 cargo install --git https://github.com/lifr0m/tmux-tab
@@ -14,62 +16,84 @@ cargo install --git https://github.com/lifr0m/tmux-tab
 tab install
 ```
 
-`tab install` нужно выполнить один раз: после этого systemd поднимает tab при загрузке.
-Он запоминает путь к программе (`~/.cargo/bin/tab`), поэтому файл не нужно никуда переносить.
+Run `tab install` once: after that systemd starts tab on boot. It records the path of the
+binary (`~/.cargo/bin/tab`), so leave the file where it is.
 
-### Обновление
+### Update
 
 ```bash
 cargo install --git https://github.com/lifr0m/tmux-tab --force
 ```
 
-Работающий сервер продолжит работать на старой версии. Новая подхватится после перезагрузки
-или после `systemctl restart tab` (под root) / `systemctl --user restart tab`. При таком
-перезапуске работающие команды останавливаются и запускаются заново — как при перезагрузке.
+The running server keeps the old version until it restarts: after a reboot, or after
+`systemctl restart tab` (root) / `systemctl --user restart tab`. Such a restart stops running
+commands and starts them again, just like a reboot.
 
-## Команды
+### Uninstall
 
-| Команда | Что делает |
+```bash
+tab uninstall
+```
+
+```bash
+cargo uninstall tab
+```
+
+```bash
+rm -rf ~/.local/share/tab
+```
+
+The last command deletes saved sessions and all window logs.
+
+## Commands
+
+| Command | What it does |
 |---|---|
-| `tab new ИМЯ` | создать сессию и подключиться |
-| `tab new -d ИМЯ` | создать сессию в фоне |
-| `tab attach ИМЯ` (`tab a ИМЯ`) | подключиться к сессии |
-| `tab ls` | сессии и окна, что в них запущено |
-| `tab kill ИМЯ` | закрыть сессию |
-| `tab log ИМЯ[:N]` | лог окна: листать, искать (`\| grep` тоже работает) |
-| `tab save ИМЯ[:N] ФАЙЛ` | сохранить весь лог окна в файл |
-| `tab install` / `tab uninstall` | включить / выключить автозапуск |
+| `tab new NAME` | create a session and attach |
+| `tab new -d NAME` | create a session in the background |
+| `tab attach NAME` (`tab a NAME`) | attach to a session |
+| `tab ls` | sessions and windows, and what runs in them |
+| `tab kill NAME` | close a session |
+| `tab log NAME[:N]` | view a window's log with search (`\| grep` works too) |
+| `tab save NAME[:N] FILE` | save a window's full log to a file |
+| `tab install` / `tab uninstall` | enable / disable start on boot |
 
-Без аргументов `tab` только показывает справку.
+`tab` with no arguments only prints help.
 
-## Внутри сессии: Ctrl+X, затем
+## Inside a session: Ctrl+X, then
 
-| Клавиша | Действие |
+| Key | Action |
 |---|---|
-| `c` | новое окно |
-| `n` / `p` / `l` | следующее / предыдущее / прошлое окно |
-| `0`–`9` | окно по номеру |
-| `,` | переименовать окно |
-| `x` | закрыть окно |
-| `[` | лог окна с поиском |
-| `]` | сохранить лог в файл |
-| `w` | список всех сессий и окон |
-| `(` / `)` | предыдущая / следующая сессия |
-| `$` | переименовать сессию |
-| `d` | отключиться (можно просто закрыть терминал) |
-| `Ctrl+X` | отправить Ctrl+X программе |
+| `c` | new window |
+| `n` / `p` / `l` | next / previous / last window |
+| `0`–`9` | window by number |
+| `,` | rename window |
+| `x` | kill window |
+| `[` | view the window's log, search |
+| `]` | save the log to a file |
+| `w` | list all sessions and windows |
+| `(` / `)` | previous / next session |
+| `$` | rename session |
+| `d` | detach (closing the terminal works too) |
+| `Ctrl+X` | send Ctrl+X to the program |
 
-После `Ctrl+X` внизу появляется подсказка со списком окон. Буквы работают и в русской
-раскладке: это те же физические клавиши.
+The bottom line shows the session and its windows, like tmux: `[web] 0:api* 1:worker-`
+(`*` is the current window, `-` the previous one). After Ctrl+X it shows a key hint.
+Keys also work in the Russian keyboard layout (same physical keys).
 
-В логе: `/` (или `.`) — поиск, `n`/`т` — дальше, `F` — следить за новыми строками,
-`q`/`й` — выход.
+In the log viewer: `/` search, `n` next match, `F` follow new lines, `q` quit.
 
-## Перезагрузка
+## Reboot
 
-Поднимаются все сессии и окна в тех же папках, а над приглашением виден старый вывод.
-Команда в окне запускается снова, **только если она работала в момент выключения**.
-Если её остановили через Ctrl+C или она завершилась сама, после перезагрузки она не запустится.
+All sessions and windows come back in the same directories, with the old output visible.
+A command is started again **only if it was running at shutdown**: if it was stopped with
+Ctrl+C or had exited by itself, it is not restarted.
 
-Данные лежат в `~/.local/share/tab/`: `state.json` — сессии и команды,
-`windows/<id>/log` — полный лог каждого окна.
+Without `tab install`, everything works until the reboot; after it, the first `tab` command
+starts the server and restores everything.
+
+## Logs
+
+Each window has a log at `~/.local/share/tab/windows/<id>/log`: plain text without
+terminal control codes (colors kept). When it reaches 256 MB it is renamed to `log.1`
+and a new `log` starts, so a window uses at most ~512 MB.

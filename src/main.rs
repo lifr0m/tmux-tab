@@ -5,31 +5,31 @@ mod server;
 mod util;
 
 const HELP: &str = "\
-tab — сессии и окна в терминале, которые переживают перезагрузку сервера
+tab: terminal sessions and windows that survive a server reboot
 
-Команды:
-  tab new ИМЯ            создать сессию и подключиться к ней
-  tab new -d ИМЯ         создать сессию, не подключаясь
-  tab attach ИМЯ         подключиться к сессии (коротко: tab a ИМЯ)
-  tab ls                 сессии и окна (▶ — что запущено)
-  tab kill ИМЯ           закрыть сессию со всеми окнами
-  tab log ИМЯ[:N]        лог окна N (без N — активного): листать, искать
-  tab save ИМЯ[:N] ФАЙЛ  сохранить весь лог окна в файл
-  tab install            включить автозапуск после перезагрузки (один раз)
-  tab uninstall          выключить автозапуск
-  tab help               эта справка
+Commands:
+  tab new NAME            create a session and attach to it
+  tab new -d NAME         create a session without attaching
+  tab attach NAME         attach to a session (short: tab a NAME)
+  tab ls                  list sessions and windows (▶ = running command)
+  tab kill NAME           close a session and all its windows
+  tab log NAME[:N]        view the log of window N (default: active window), with search
+  tab save NAME[:N] FILE  save the full log of a window to a file
+  tab install             start on boot (run once)
+  tab uninstall           do not start on boot
+  tab help                this help
 
-Внутри сессии: Ctrl+X, затем
-  c  новое окно            n / p  следующее / предыдущее    0-9  окно по номеру
-  l  прошлое окно          ,      переименовать окно         x    закрыть окно
-  [  лог окна и поиск      ]      сохранить лог в файл       w    все сессии и окна
-  (  )  пред./след. сессия $      переименовать сессию       d    отключиться
-  Ctrl+X ещё раз — отправить Ctrl+X программе.
-Клавиши работают и в русской раскладке. Закрыть терминал/SSH — то же, что отключиться.
+Inside a session press Ctrl+X, then:
+  c  new window           n / p  next / previous window    0-9  window by number
+  l  last window          ,      rename window             x    kill window
+  [  view log, search     ]      save log to file          w    all sessions and windows
+  ( ) prev / next session $      rename session            d    detach
+  Ctrl+X again sends Ctrl+X to the program.
+Keys also work in the Russian keyboard layout. Closing the terminal or SSH = detach.
 
-После перезагрузки поднимаются все сессии и окна в тех же папках. Команда запускается снова,
-только если она работала в момент выключения (если её остановили через Ctrl+C или она
-завершилась сама — не запускается).
+After a reboot all sessions and windows come back in the same directories. A command is
+started again only if it was running at shutdown (not if it was stopped with Ctrl+C or
+had exited by itself).
 ";
 
 fn main() {
@@ -52,17 +52,17 @@ fn main() {
         ["server"] => server::run(),
         [cmd, ..] => {
             let usage = match *cmd {
-                "new" => "tab new ИМЯ  или  tab new -d ИМЯ",
-                "attach" | "a" => "tab attach ИМЯ",
-                "kill" => "tab kill ИМЯ",
-                "log" => "tab log ИМЯ[:N]",
-                "save" => "tab save ИМЯ[:N] ФАЙЛ",
+                "new" => "tab new NAME  or  tab new -d NAME",
+                "attach" | "a" => "tab attach NAME",
+                "kill" => "tab kill NAME",
+                "log" => "tab log NAME[:N]",
+                "save" => "tab save NAME[:N] FILE",
                 _ => "",
             };
             if usage.is_empty() {
-                eprintln!("tab: неизвестная команда «{cmd}». Все команды: tab help");
+                eprintln!("tab: unknown command \"{cmd}\". All commands: tab help");
             } else {
-                eprintln!("tab: использование: {usage}");
+                eprintln!("tab: usage: {usage}");
             }
             2
         }

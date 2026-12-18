@@ -1,4 +1,4 @@
-//! Клиент: команды tab new/attach/ls/…, подключение к сессии и управление через Ctrl+X.
+//! Client: the tab new/attach/ls/… commands, attaching to a session and the Ctrl+X key bindings.
 use crate::logclean::strip_sgr;
 use crate::proto::*;
 use crate::util::*;
@@ -15,16 +15,18 @@ use std::thread;
 use std::time::Duration;
 
 const PREFIX: u8 = 0x18; // Ctrl+X
-const TERM_RESET: &str = "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>";
+const ENTER_SCREEN: &str = "\x1b[?1049h\x1b[H\x1b[2J";
+const LEAVE_SCREEN: &str = "\x1b[0m\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[?1049l";
+const BAR_STYLE: &str = "\x1b[0;30;43m"; // prompts and messages: black on yellow
 
-// ───────────────────────── связь с сервером ─────────────────────────
+// ───────────────────────── talking to the server ─────────────────────────
 
 fn connect() -> io::Result<UnixStream> {
     UnixStream::connect(sock())
 }
 
 fn request(v: Value) -> Result<Value, String> {
-    let mut s = connect().map_err(|_| "сервер tab не запущен".to_string())?;
+    let mut s = connect().map_err(|_| "tab server is not running".to_string())?;
     s.write_all(&json_frame(JSON, &v)).map_err(|e| e.to_string())?;
     let (_, data) = read_frame(&mut s).map_err(|e| e.to_string())?;
     let r: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
@@ -67,7 +69,7 @@ fn exe() -> String {
     std::env::current_exe().and_then(|p| p.canonicalize()).map(|p| p.display().to_string()).unwrap_or_else(|_| "tab".into())
 }
 
-/// Запустить сервер, если он не запущен. Сервер сам поднимает сохранённые сессии.
+/// Start the server if it is not running. The server restores saved sessions by itself.
 fn ensure_server() -> Result<(), String> {
     if !alive() {
         if has_systemd() && unit_path().exists() {
@@ -84,7 +86,7 @@ fn ensure_server() -> Result<(), String> {
                     Ok(())
                 });
             }
-            c.spawn().map_err(|e| format!("не удалось запустить сервер: {e}"))?;
+            c.spawn().map_err(|e| format!("failed to start the server: {e}"))?;
         }
         for _ in 0..50 {
             if alive() {
@@ -93,11 +95,11 @@ fn ensure_server() -> Result<(), String> {
             thread::sleep(Duration::from_millis(100));
         }
         if !alive() {
-            return Err(format!("сервер не запустился, см. {}", base().join("server.log").display()));
+            return Err(format!("the server did not start, see {}", base().join("server.log").display()));
         }
     }
     if has_systemd() && !unit_path().exists() {
-        eprintln!("\x1b[33mВнимание: автозапуск после перезагрузки не включён. Включить: tab install\x1b[0m");
+        eprintln!("\x1b[33mWarning: start on boot is not enabled. Enable it: tab install\x1b[0m");
     }
     Ok(())
 }
@@ -115,27 +117,27 @@ fn nested() -> Option<String> {
     std::env::var("TAB_SESSION").ok().filter(|s| !s.is_empty())
 }
 
-// ───────────────────────── команды ─────────────────────────
+// ───────────────────────── commands ─────────────────────────
 
 pub fn cmd_new(name: &str, detached: bool) -> i32 {
     if !valid_name(name) {
-        return fail("имя сессии: буквы, цифры, «-», «_», «.» (до 40 символов)");
+        return fail(NAME_RULE);
     }
     if !detached {
         if let Some(s) = nested() {
-            return fail(format!("вы уже внутри сессии «{s}». Создайте её из обычного терминала или используйте: tab new -d {name}"));
+            return fail(format!("you are already inside session \"{s}\". Create it from a normal terminal, or use: tab new -d {name}"));
         }
         if !isatty(0) || !isatty(1) {
-            return fail("нужен терминал. Создать в фоне: tab new -d ИМЯ");
+            return fail("a terminal is required. To create in the background: tab new -d NAME");
         }
     }
     if let Err(e) = ensure_server() {
         return fail(e);
     }
     if detached {
-        return match request(json!({"op": "new", "name": name, "cwd": cwd(), "detached": true, "rows": 40, "cols": 160})) {
+        return match request(json!({"op": "new", "name": name, "cwd": cwd(), "detached": true, "rows": 41, "cols": 160})) {
             Ok(_) => {
-                println!("Сессия «{name}» создана. Подключиться: tab attach {name}");
+                println!("Session \"{name}\" created. Attach: tab attach {name}");
                 0
             }
             Err(e) => fail(e),
@@ -146,10 +148,10 @@ pub fn cmd_new(name: &str, detached: bool) -> i32 {
 
 pub fn cmd_attach(name: &str) -> i32 {
     if let Some(s) = nested() {
-        return fail(format!("вы уже внутри сессии «{s}». Переключиться: Ctrl+X w"));
+        return fail(format!("you are already inside session \"{s}\". Switch: Ctrl+X w"));
     }
     if !isatty(0) || !isatty(1) {
-        return fail("нужен терминал");
+        return fail("a terminal is required");
     }
     if let Err(e) = ensure_server() {
         return fail(e);
@@ -167,11 +169,11 @@ pub fn cmd_ls() -> i32 {
     };
     let sessions = list["sessions"].as_array().cloned().unwrap_or_default();
     if sessions.is_empty() {
-        println!("Сессий нет. Создать: tab new ИМЯ");
+        println!("No sessions. Create one: tab new NAME");
     }
     for s in sessions {
         let n = s["clients"].as_u64().unwrap_or(0);
-        let att = if n > 0 { "  \x1b[33m(подключена)\x1b[0m" } else { "" };
+        let att = if n > 0 { "  \x1b[33m(attached)\x1b[0m" } else { "" };
         println!("\x1b[1m{}\x1b[0m{att}", s["name"].as_str().unwrap_or(""));
         print_windows(&s, None);
     }
@@ -194,32 +196,32 @@ fn print_windows(s: &Value, numbered_from: Option<usize>) {
 
 pub fn cmd_kill(name: &str) -> i32 {
     if !alive() {
-        return fail("сервер tab не запущен");
+        return fail("tab server is not running");
     }
     match request(json!({"op": "kill", "name": name})) {
         Ok(_) => {
-            println!("Сессия «{name}» закрыта.");
+            println!("Session \"{name}\" closed.");
             0
         }
         Err(e) => fail(e),
     }
 }
 
-/// «web» или «web:2» → папка окна (по умолчанию активное окно сессии).
+/// "web" or "web:2" → the window's directory (default: the session's active window).
 fn window_dir(spec: &str) -> Result<(String, PathBuf), String> {
     let (name, idx) = match spec.rsplit_once(':') {
-        Some((n, i)) => (n, Some(i.parse::<u64>().map_err(|_| format!("номер окна «{i}» — не число"))?)),
+        Some((n, i)) => (n, Some(i.parse::<u64>().map_err(|_| format!("window number \"{i}\" is not a number"))?)),
         None => (spec, None),
     };
     ensure_server()?;
     let list = request(json!({"op": "list"}))?;
     let s = list["sessions"].as_array().and_then(|a| a.iter().find(|s| s["name"] == name).cloned())
-        .ok_or_else(|| format!("сессии «{name}» нет"))?;
+        .ok_or_else(|| format!("no session \"{name}\""))?;
     let wins = s["windows"].as_array().cloned().unwrap_or_default();
     let w = match idx {
         Some(i) => wins.iter().find(|w| w["index"] == i),
         None => wins.iter().find(|w| w["active"] == true),
-    }.ok_or_else(|| format!("в сессии «{name}» нет окна {}", idx.unwrap_or(0)))?;
+    }.ok_or_else(|| format!("session \"{name}\" has no window {}", idx.unwrap_or(0)))?;
     Ok((format!("{name}:{}", w["index"]), PathBuf::from(w["dir"].as_str().unwrap_or(""))))
 }
 
@@ -253,7 +255,7 @@ pub fn cmd_save(spec: &str, file: &str) -> i32 {
 
 pub fn cmd_install() -> i32 {
     if !has_systemd() {
-        return fail("на этом сервере нет systemd — автозапуск после перезагрузки настроить не получится");
+        return fail("this machine has no systemd, so start on boot cannot be set up");
     }
     let root = is_root();
     let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_else(|_| "root".into());
@@ -262,7 +264,7 @@ pub fn cmd_install() -> i32 {
         env += &format!(" TAB_HOME={t}");
     }
     let unit = format!(
-        "[Unit]\nDescription=tab — сессии и окна, которые переживают перезагрузку\n{}\n[Service]\nExecStart={} server\n{env}\nKillMode=mixed\nTimeoutStopSec=20\nRestart=on-failure\n\n[Install]\nWantedBy={}\n",
+        "[Unit]\nDescription=tab: terminal sessions that survive a reboot\n{}\n[Service]\nExecStart={} server\n{env}\nKillMode=mixed\nTimeoutStopSec=20\nRestart=on-failure\n\n[Install]\nWantedBy={}\n",
         if root { "After=network-online.target\nWants=network-online.target\n" } else { "" },
         exe(),
         if root { "multi-user.target" } else { "default.target" },
@@ -271,10 +273,10 @@ pub fn cmd_install() -> i32 {
         let _ = fs::create_dir_all(d);
     }
     if let Err(e) = fs::write(unit_path(), unit) {
-        return fail(format!("не удалось записать {}: {e}", unit_path().display()));
+        return fail(format!("failed to write {}: {e}", unit_path().display()));
     }
     if alive() {
-        // Сервер был запущен вручную — передаём его systemd. Сессии и команды поднимутся заново.
+        // The server was started by hand: hand it over to systemd. Sessions and commands come back.
         let _ = request(json!({"op": "quit"}));
         for _ in 0..100 {
             if !alive() {
@@ -290,11 +292,11 @@ pub fn cmd_install() -> i32 {
     if !root {
         let ok = Command::new("loginctl").args(["enable-linger", &user]).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
         if !ok {
-            println!("Чтобы сессии поднимались сразу после загрузки, а не после вашего входа, выполните:\n  sudo loginctl enable-linger {user}");
+            println!("To start sessions right after boot (not only after you log in), run:\n  sudo loginctl enable-linger {user}");
         }
     }
-    println!("Автозапуск включён: после перезагрузки сессии, окна и работавшие команды восстановятся сами.");
-    println!("Программа запускается из {} — не перемещайте файл (или выполните tab install снова).", exe());
+    println!("Start on boot enabled: after a reboot, sessions, windows and running commands come back by themselves.");
+    println!("The service runs {}. If you move this file, run tab install again.", exe());
     0
 }
 
@@ -304,11 +306,11 @@ pub fn cmd_uninstall() -> i32 {
         let _ = fs::remove_file(unit_path());
         let _ = systemctl(&["daemon-reload"]);
     }
-    println!("Автозапуск выключен. Сервер остановлен; список сессий сохранён и поднимется при следующем запуске tab.");
+    println!("Start on boot disabled. The server is stopped; sessions are saved and come back the next time you run tab.");
     0
 }
 
-// ───────────────────────── логи ─────────────────────────
+// ───────────────────────── logs ─────────────────────────
 
 fn log_files(dir: &Path) -> Vec<PathBuf> {
     ["log.1", "log"].iter().map(|f| dir.join(f)).filter(|p| p.exists()).collect()
@@ -318,18 +320,18 @@ fn less_escape(s: &str) -> String {
     s.chars().flat_map(|c| if "?:.%\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect()
 }
 
-/// Открыть лог в less: сразу в конце, поиск, слежение. Работают и русские клавиши.
+/// Open the log in less: starts at the end, with search and follow mode.
+/// The same keys also work in the Russian layout (same physical keys).
 fn view_log(dir: &Path, title: &str) {
     let log = dir.join("log");
     let Some(less) = which("less") else {
-        eprintln!("tab: не найден less. Лог лежит в {}", log.display());
+        eprintln!("tab: less not found. The log is at {}", log.display());
         return;
     };
     let keys = base().join("lesskey");
     let _ = fs::write(&keys, "#command\nй quit\nЙ quit\nт repeat-search\nТ reverse-search\n. forw-search\n, back-search\n\
          А forw-forever\nп goto-line\nП goto-end\n\\e\\e quit\n");
-    let prompt = format!("{}  / поиск  n N дальше назад  F следить  q выход  %pb\\%",
-        less_escape(&format!("лог {title}")));
+    let prompt = format!("{}  / search  n N next prev  F follow  q quit  %pb\\%", less_escape(&format!("log {title}")));
     let mut c = Command::new(&less);
     let ver = Command::new(&less).arg("-V").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     if ver.split_whitespace().nth(1).and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 582) {
@@ -349,7 +351,7 @@ fn save_log(dir: &Path, file: &str) -> Result<String, String> {
         None => PathBuf::from(file),
     };
     let path = if path.is_absolute() { path } else { Path::new(&cwd()).join(path) };
-    let mut out = File::create(&path).map_err(|e| format!("не удалось создать {}: {e}", path.display()))?;
+    let mut out = File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     for p in log_files(dir) {
         let mut f = File::open(p).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 1 << 20];
@@ -362,10 +364,10 @@ fn save_log(dir: &Path, file: &str) -> Result<String, String> {
         }
     }
     let mb = out.metadata().map(|m| m.len()).unwrap_or(0) as f64 / 1048576.0;
-    Ok(format!("Сохранено: {} ({mb:.1} МБ)", path.display()))
+    Ok(format!("Saved: {} ({mb:.1} MB)", path.display()))
 }
 
-// ───────────────────────── подключение ─────────────────────────
+// ───────────────────────── attached session ─────────────────────────
 
 enum End {
     Detach,
@@ -380,7 +382,7 @@ fn run(mut name: String, op: &str) -> i32 {
     loop {
         match attach_once(&name, op, window) {
             Ok(End::Detach) => {
-                println!("Отключились от «{name}». Окна работают дальше. Вернуться: tab attach {name}");
+                println!("[detached from session {name}] Windows keep running. Back: tab attach {name}");
                 return 0;
             }
             Ok(End::Closed(msg)) => {
@@ -392,12 +394,13 @@ fn run(mut name: String, op: &str) -> i32 {
                 window = w;
                 op = "attach";
             }
-            Ok(End::Lost) => return fail("связь с сервером потеряна"),
+            Ok(End::Lost) => return fail("lost connection to the server"),
             Err(e) => return fail(e),
         }
     }
 }
 
+/// Raw keyboard mode plus a separate screen (like tmux): on exit the terminal looks as before.
 struct RawMode {
     orig: libc::termios,
 }
@@ -410,6 +413,7 @@ impl RawMode {
         }
         let r = RawMode { orig };
         r.raw();
+        write_fd(1, ENTER_SCREEN.as_bytes());
         Ok(r)
     }
     fn raw(&self) {
@@ -426,17 +430,16 @@ impl RawMode {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        write_fd(1, LEAVE_SCREEN.as_bytes());
         self.cooked();
-        let (rows, _) = term_size();
-        write_fd(1, format!("{TERM_RESET}\x1b[{rows};1H\r\n").as_bytes());
     }
 }
 
 #[derive(Default)]
 struct State {
-    hold: bool,     // внизу показана наша строка — вывод окна временно не рисуем
-    dirty: bool,    // пока держали, пришёл вывод — нужна полная перерисовка
-    msg: bool,      // строка внизу — это временное сообщение
+    hold: bool,  // our prompt is on the status line: don't draw frames for now
+    dirty: bool, // a frame arrived while holding: a full redraw is needed
+    msg: bool,   // the status line shows a temporary message
     status: Value,
     end: Option<End>,
 }
@@ -466,41 +469,27 @@ fn fit(text: &str, cols: usize) -> String {
     s
 }
 
+/// Draw a prompt or message over the status line.
 fn draw_bar(text: &str) {
     let (rows, cols) = term_size();
-    write_fd(1, format!("\x1b7\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m\x1b8", fit(text, cols as usize)).as_bytes());
+    write_fd(1, format!("\x1b7\x1b[{rows};1H{BAR_STYLE}{}\x1b[0m\x1b8", fit(text, cols as usize)).as_bytes());
 }
 
-/// Убрать строку внизу и вернуть то, что было под ней.
-fn end_bar(cx: &Ctx) {
+fn release(st: &Arc<Mutex<State>>, wr: &Arc<Mutex<UnixStream>>) {
     let dirty = {
-        let mut s = lk(&cx.st);
+        let mut s = lk(st);
         s.hold = false;
         s.msg = false;
         std::mem::take(&mut s.dirty)
     };
-    if dirty {
-        ctrl(&cx.wr, json!({"op": "redraw"}));
-    } else {
-        ctrl(&cx.wr, json!({"op": "redraw_row", "row": term_size().0 - 1}));
-    }
+    // If frames were skipped, redraw everything; otherwise just the status line.
+    ctrl(wr, json!({"op": if dirty { "redraw" } else { "redraw_status" }}));
 }
 
-/// Действие, после которого сервер сам перерисует экран (переключение, новое окно).
+/// An action after which the server redraws the screen by itself (switching, new window).
 fn server_action(cx: &Ctx, v: Value) {
-    {
-        let mut s = lk(&cx.st);
-        s.hold = false;
-        s.msg = false;
-        s.dirty = false;
-    }
+    release(&cx.st, &cx.wr);
     ctrl(&cx.wr, v);
-}
-
-fn windows_line(status: &Value) -> String {
-    let wins = status["windows"].as_array().cloned().unwrap_or_default();
-    wins.iter().map(|w| format!("{}:{}{}", w["index"], w["name"].as_str().unwrap_or(""), if w["active"] == true { "*" } else { "" }))
-        .collect::<Vec<_>>().join(" ")
 }
 
 fn active_window(status: &Value) -> Value {
@@ -517,12 +506,12 @@ fn read_stdin(buf: &mut [u8]) -> usize {
     }
 }
 
-/// Ввод строки в нижней строке (переименование, имя файла). Esc или Ctrl+C — отмена.
+/// Read a line on the status line (rename, file name). Esc or Ctrl+C cancels.
 fn bar_input(prompt: &str, init: &str) -> Option<String> {
     let mut text = init.to_string();
     let mut buf = [0u8; 256];
     loop {
-        draw_bar(&format!(" {prompt}{text}█"));
+        draw_bar(&format!("{prompt}{text}█"));
         let n = read_stdin(&mut buf);
         if n == 0 {
             return None;
@@ -532,7 +521,7 @@ fn bar_input(prompt: &str, init: &str) -> Option<String> {
             if n == 1 {
                 return None;
             }
-            continue; // стрелки и т.п. — игнорируем
+            continue; // arrows etc. are ignored
         }
         for ch in String::from_utf8_lossy(d).chars() {
             match ch {
@@ -550,20 +539,21 @@ fn bar_input(prompt: &str, init: &str) -> Option<String> {
 }
 
 fn bar_confirm(prompt: &str) -> bool {
-    draw_bar(&format!(" {prompt} (y — да, любая другая клавиша — нет)"));
+    draw_bar(&format!("{prompt} (y/n)"));
     let mut buf = [0u8; 16];
     let n = read_stdin(&mut buf);
     matches!(String::from_utf8_lossy(&buf[..n]).chars().next(), Some('y' | 'Y' | 'н' | 'Н'))
 }
 
-/// Выйти из сырого режима и остановить вывод (для less, списка окон), потом вернуться.
+/// Leave raw mode and stop frames (for less and the window list), then come back.
 fn suspended<T>(cx: &Ctx, f: impl FnOnce() -> T) -> T {
     ctrl(&cx.wr, json!({"op": "pause"}));
     lk(&cx.st).hold = true;
-    write_fd(1, b"\x1b[0m");
+    write_fd(1, LEAVE_SCREEN.as_bytes());
     cx.raw.cooked();
     let r = f();
     cx.raw.raw();
+    write_fd(1, ENTER_SCREEN.as_bytes());
     {
         let mut s = lk(&cx.st);
         s.hold = false;
@@ -585,17 +575,17 @@ fn picker(current: &str) -> Option<(String, usize)> {
             }
         };
         let mut items = Vec::new();
-        println!("Сессии и окна:\n");
+        println!("Sessions and windows:\n");
         for s in list["sessions"].as_array().cloned().unwrap_or_default() {
             let name = s["name"].as_str().unwrap_or("").to_string();
-            let here = if name == current { "  \x1b[2m(текущая)\x1b[0m" } else { "" };
+            let here = if name == current { "  \x1b[2m(current)\x1b[0m" } else { "" };
             println!("\x1b[1m{name}\x1b[0m{here}");
             print_windows(&s, Some(items.len() + 1));
             for w in s["windows"].as_array().cloned().unwrap_or_default() {
                 items.push((name.clone(), w["index"].as_u64().unwrap_or(0) as usize));
             }
         }
-        print!("\nНомер (Enter — назад): ");
+        print!("\nNumber (Enter to go back): ");
         let _ = io::stdout().flush();
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line).ok()?;
@@ -614,14 +604,20 @@ fn neighbor_session(current: &str, step: isize) -> Option<String> {
     (names[j] != current).then(|| names[j].clone())
 }
 
-const HELP_BAR: &str = "c новое  n p след пред  0-9  l прошлое  , имя  x закрыть  [ лог  ] сохранить  w список  ( ) сессии  $ имя сессии  d отключиться";
+const KEYS_HINT: &str = "c new  n/p next/prev  0-9 select  l last  , rename  x kill  [ log  ] save log  w list  ( ) session  $ rename session  d detach";
 
-/// Клавиша после Ctrl+X. Буквы работают и в русской раскладке (те же физические клавиши).
+fn show_and_wait(cx: &Ctx, text: &str, ms: u64) {
+    draw_bar(text);
+    thread::sleep(Duration::from_millis(ms));
+    release(&cx.st, &cx.wr);
+}
+
+/// The key after Ctrl+X. Letters also work in the Russian layout (same physical keys).
 fn on_key(cx: &Ctx, key: Option<char>, session: &str) -> Option<End> {
     let status = lk(&cx.st).status.clone();
     let win = active_window(&status);
     let Some(k) = key else {
-        end_bar(cx);
+        release(&cx.st, &cx.wr);
         return None;
     };
     match k {
@@ -632,22 +628,22 @@ fn on_key(cx: &Ctx, key: Option<char>, session: &str) -> Option<End> {
         '0'..='9' => server_action(cx, json!({"op": "select", "index": k.to_digit(10)})),
         ',' | 'б' => {
             let cur = win["name"].as_str().unwrap_or("").to_string();
-            if let Some(n) = bar_input("Имя окна (пусто — по запущенной программе): ", &cur) {
+            if let Some(n) = bar_input("(rename-window) ", &cur) {
                 ctrl(&cx.wr, json!({"op": "rename_window", "name": n}));
             }
-            end_bar(cx);
+            release(&cx.st, &cx.wr);
         }
         '$' | ';' => {
-            if let Some(n) = bar_input("Имя сессии: ", session) {
+            if let Some(n) = bar_input("(rename-session) ", session) {
                 ctrl(&cx.wr, json!({"op": "rename_session", "name": n}));
             }
-            end_bar(cx);
+            release(&cx.st, &cx.wr);
         }
         'x' | 'ч' | '&' | '?' => {
-            if bar_confirm(&format!("Закрыть окно {}:{}?", win["index"], win["name"].as_str().unwrap_or(""))) {
+            if bar_confirm(&format!("kill window {} ({})?", win["index"], win["name"].as_str().unwrap_or(""))) {
                 ctrl(&cx.wr, json!({"op": "kill_window"}));
             }
-            end_bar(cx);
+            release(&cx.st, &cx.wr);
         }
         '[' | 'х' => {
             let dir = PathBuf::from(win["dir"].as_str().unwrap_or(""));
@@ -657,12 +653,10 @@ fn on_key(cx: &Ctx, key: Option<char>, session: &str) -> Option<End> {
         ']' | 'ъ' => {
             let dir = PathBuf::from(win["dir"].as_str().unwrap_or(""));
             let def = format!("{session}-{}-{}.log", win["index"], now("%Y%m%d-%H%M"));
-            if let Some(f) = bar_input("Сохранить лог в файл: ", &def) {
-                let msg = save_log(&dir, &f).unwrap_or_else(|e| format!("Ошибка: {e}"));
-                draw_bar(&format!(" {msg}"));
-                thread::sleep(Duration::from_millis(1800));
+            match bar_input("(save log to file) ", &def) {
+                Some(f) => show_and_wait(cx, &save_log(&dir, &f).unwrap_or_else(|e| format!("Error: {e}")), 1800),
+                None => release(&cx.st, &cx.wr),
             }
-            end_bar(cx);
         }
         'w' | 'ц' | 's' | 'ы' => match suspended(cx, || picker(session)) {
             Some((s, i)) if s == session => server_action(cx, json!({"op": "select", "index": i})),
@@ -671,25 +665,21 @@ fn on_key(cx: &Ctx, key: Option<char>, session: &str) -> Option<End> {
         },
         '(' | ')' => match neighbor_session(session, if k == '(' { -1 } else { 1 }) {
             Some(s) => return Some(End::Switch(s, None)),
-            None => {
-                draw_bar(" Других сессий нет");
-                thread::sleep(Duration::from_millis(1200));
-                end_bar(cx);
-            }
+            None => show_and_wait(cx, "No other sessions", 1200),
         },
         'd' | 'в' => return Some(End::Detach),
         '\u{18}' => {
-            end_bar(cx);
-            send(&cx.wr, INPUT, &[PREFIX]); // Ctrl+X дважды — отправить Ctrl+X программе
+            release(&cx.st, &cx.wr);
+            send(&cx.wr, INPUT, &[PREFIX]); // Ctrl+X twice sends Ctrl+X to the program
         }
-        _ => end_bar(cx),
+        _ => release(&cx.st, &cx.wr),
     }
     None
 }
 
 fn decode_key(d: &[u8]) -> (Option<char>, usize) {
     if d[0] == 0x1b {
-        return (None, d.len()); // Esc или стрелка — отмена
+        return (None, d.len()); // Esc or an arrow key: cancel
     }
     let len = match d[0] {
         0x00..=0x7f => 1,
@@ -703,7 +693,7 @@ fn decode_key(d: &[u8]) -> (Option<char>, usize) {
 
 fn attach_once(name: &str, op: &str, window: Option<usize>) -> Result<End, String> {
     let (rows, cols) = term_size();
-    let stream = connect().map_err(|_| "сервер tab не запущен".to_string())?;
+    let stream = connect().map_err(|_| "tab server is not running".to_string())?;
     let mut rd = stream.try_clone().map_err(|e| e.to_string())?;
     let wr = Arc::new(Mutex::new(stream));
     let mut req = json!({"op": op, "name": name, "rows": rows, "cols": cols, "cwd": cwd()});
@@ -717,9 +707,6 @@ fn attach_once(name: &str, op: &str, window: Option<usize>) -> Result<End, Strin
         return Err(e.to_string());
     }
 
-    if op == "new" {
-        write_fd(1, format!("\x1b[2m── сессия «{name}» · управление: Ctrl+X (подсказка появится внизу) · d — отключиться ──\x1b[0m\r\n").as_bytes());
-    }
     let raw = RawMode::enter().map_err(|e| e.to_string())?;
     let st = Arc::new(Mutex::new(State::default()));
     let mut fds = [0i32; 2];
@@ -745,21 +732,13 @@ fn attach_once(name: &str, op: &str, window: Option<usize>) -> Result<End, Strin
                         if !s.hold {
                             s.hold = true;
                             s.msg = true;
-                            draw_bar(&format!(" {}", String::from_utf8_lossy(&d)));
+                            draw_bar(&String::from_utf8_lossy(&d));
                             let (st, wr) = (st.clone(), wr2.clone());
                             thread::spawn(move || {
                                 thread::sleep(Duration::from_secs(2));
-                                let dirty = {
-                                    let mut s = lk(&st);
-                                    if !s.msg {
-                                        return;
-                                    }
-                                    s.hold = false;
-                                    s.msg = false;
-                                    std::mem::take(&mut s.dirty)
-                                };
-                                let v = if dirty { json!({"op": "redraw"}) } else { json!({"op": "redraw_row", "row": term_size().0 - 1}) };
-                                ctrl(&wr, v);
+                                if lk(&st).msg {
+                                    release(&st, &wr);
+                                }
                             });
                         }
                     }
@@ -813,7 +792,7 @@ fn input_loop(cx: &Ctx, pipe_r: i32, name: &str) -> End {
         }
         let n = read_stdin(&mut buf);
         if n == 0 {
-            return End::Detach; // терминал закрыли — просто отключаемся
+            return End::Detach; // the terminal was closed: just detach
         }
         let data = &buf[..n];
         let mut i = 0;
@@ -822,7 +801,7 @@ fn input_loop(cx: &Ctx, pipe_r: i32, name: &str) -> End {
                 prefix = false;
                 let (key, len) = decode_key(&data[i..]);
                 i += len;
-                // сессию могли переименовать — берём актуальное имя
+                // the session may have been renamed: use the current name
                 let cur = lk(&cx.st).status["name"].as_str().unwrap_or(name).to_string();
                 if let Some(end) = on_key(cx, key, &cur) {
                     return end;
@@ -844,8 +823,7 @@ fn input_loop(cx: &Ctx, pipe_r: i32, name: &str) -> End {
                     s.hold = true;
                     s.msg = false;
                     s.dirty = false;
-                    let session = s.status["name"].as_str().unwrap_or(name).to_string();
-                    draw_bar(&format!(" {session} │ {} │ {HELP_BAR}", windows_line(&s.status)));
+                    draw_bar(KEYS_HINT);
                 }
             }
         }

@@ -1,5 +1,8 @@
-//! Фоновый сервер: держит сессии и окна, пишет логи, сохраняет состояние,
-//! после перезапуска (перезагрузки) поднимает всё обратно.
+//! Background server: owns sessions and windows, writes logs, saves state,
+//! and brings everything back after a restart (reboot).
+//!
+//! Like tmux, every window is emulated (vt100) and clients receive rendered
+//! screen updates plus a status line on the bottom row.
 use crate::logclean::LogWriter;
 use crate::proto::*;
 use crate::util::*;
@@ -19,9 +22,8 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const RING: usize = 1 << 20; // сырой вывод окна в памяти
-const REPLAY: usize = 64 * 1024; // сколько истории показать при подключении
-const MAX_QUEUE: usize = 16 << 20; // медленному клиенту больше не шлём
+const BACKPRESSURE: usize = 1 << 20; // skip rendering while a client has this much unsent
+const FRAME: Duration = Duration::from_millis(16);
 
 type Shared = Arc<Mutex<Server>>;
 
@@ -36,15 +38,14 @@ fn nz(v: u16) -> NonZeroU16 {
 struct Window {
     id: u64,
     name: String,
-    named: bool, // имя задал пользователь (иначе — имя запущенной программы)
+    named: bool, // name set by the user (otherwise: name of the running program)
     cwd: String,
     cmd: String,
-    pending: Option<String>, // команда, которую восстанавливаем после перезагрузки
+    pending: Option<String>, // command being restored after a reboot
     writer: Arc<File>,
     child: Option<Child>,
     pid: i32,
     parser: vt100::Parser,
-    ring: Vec<u8>,
     log: LogWriter,
     dir: PathBuf,
 }
@@ -52,11 +53,6 @@ struct Window {
 impl Window {
     fn feed(&mut self, data: &[u8]) {
         self.parser.process(data);
-        self.ring.extend_from_slice(data);
-        if self.ring.len() > 2 * RING {
-            let cut = self.ring.len() - RING;
-            self.ring.drain(..cut);
-        }
         self.log.feed(data);
     }
 
@@ -88,7 +84,7 @@ struct Session {
     windows: Vec<u64>,
     active: u64,
     last: Option<u64>,
-    rows: u16,
+    rows: u16, // size of the client terminal; windows get rows - 1 (status line)
     cols: u16,
 }
 
@@ -97,13 +93,15 @@ struct Client {
     tx: mpsc::Sender<Vec<u8>>,
     queued: Arc<AtomicUsize>,
     paused: bool,
+    rows: u16,
+    full: bool,  // next frame must redraw everything
+    dirty: bool, // window content changed since the last frame
+    prev: Option<vt100::Screen>,
+    last_status: String,
 }
 
 impl Client {
     fn send(&self, data: Vec<u8>) {
-        if self.queued.load(Ordering::Relaxed) > MAX_QUEUE {
-            return;
-        }
         self.queued.fetch_add(data.len(), Ordering::Relaxed);
         let _ = self.tx.send(data);
     }
@@ -119,6 +117,7 @@ pub struct Server {
     frozen: bool,
     last_state: String,
     stop: Arc<AtomicBool>,
+    host: String,
 }
 
 fn openpty(rows: u16, cols: u16) -> io::Result<(File, File)> {
@@ -174,13 +173,13 @@ impl Server {
     }
 
     fn spawn_window(&mut self, sh: &Shared, sid: u64, id: Option<u64>, cwd: &str, restore: Option<String>, name: Option<String>) -> io::Result<u64> {
-        let si = self.session_idx(sid).ok_or_else(|| io::Error::other("нет сессии"))?;
+        let si = self.session_idx(sid).ok_or_else(|| io::Error::other("no such session"))?;
         let id = id.unwrap_or_else(|| {
             let i = self.next_id;
             self.next_id += 1;
             i
         });
-        let (rows, cols, sname) = (self.sessions[si].rows, self.sessions[si].cols, self.sessions[si].name.clone());
+        let (rows, cols, sname) = (self.sessions[si].rows.saturating_sub(1).max(1), self.sessions[si].cols, self.sessions[si].name.clone());
         let dir = windows_dir().join(id.to_string());
         fs::create_dir_all(&dir)?;
         for f in ["cmd", "cwd"] {
@@ -203,23 +202,22 @@ impl Server {
             });
         }
         let child = cmd.spawn()?;
-        drop(cmd); // закрываем свою копию slave, иначе не узнаем о закрытии окна
+        drop(cmd); // close our copy of the slave, otherwise we never see the window close
         let pid = child.id() as i32;
         let mut reader = master.try_clone()?;
 
         let logpath = dir.join("log");
-        let seed = log_tail(&logpath, 48 * 1024); // после перезагрузки видно, что было раньше
         let mut parser = vt100::Parser::new(nz(rows), nz(cols), 0);
-        parser.process(&seed);
+        parser.process(&log_tail(&logpath, 48 * 1024)); // show what was there before the reboot
         let mut w = Window {
             id, named: name.is_some(), name: name.unwrap_or_else(|| "bash".into()), cwd, cmd: String::new(),
-            pending: restore.clone(), writer: Arc::new(master), child: Some(child), pid, parser, ring: seed,
+            pending: restore.clone(), writer: Arc::new(master), child: Some(child), pid, parser,
             log: LogWriter::open(&logpath)?, dir: dir.clone(),
         };
         let stamp = now("%Y-%m-%d %H:%M:%S");
         match &restore {
-            Some(c) => w.note(&format!("── {stamp} · сервер перезапущен, команда работала до выключения — запускаю снова: {c} ──")),
-            None => w.note(&format!("── {stamp} · окно создано ──")),
+            Some(c) => w.note(&format!("── {stamp} · restarted after reboot: {c} ──")),
+            None => w.note(&format!("── {stamp} · window created ──")),
         }
         self.windows.insert(id, w);
         let s = &mut self.sessions[si];
@@ -229,6 +227,7 @@ impl Server {
             s.last = Some(s.active);
         }
         s.active = id;
+        self.mark_session(sid, false);
 
         let sh2 = sh.clone();
         thread::spawn(move || {
@@ -248,7 +247,7 @@ impl Server {
             thread::spawn(move || {
                 let t = Instant::now();
                 while !dir.join("cwd").exists() && t.elapsed() < Duration::from_secs(30) {
-                    thread::sleep(Duration::from_millis(200)); // ждём первое приглашение bash
+                    thread::sleep(Duration::from_millis(200)); // wait for the first bash prompt
                 }
                 let wr = lock(&sh2).windows.get(&id).map(|w| w.writer.clone());
                 if let Some(wr) = wr {
@@ -266,49 +265,84 @@ impl Server {
     fn on_output(&mut self, id: u64, data: &[u8]) {
         let Some(w) = self.windows.get_mut(&id) else { return };
         w.feed(data);
-        let Some(si) = self.session_of_window(id) else { return };
-        let s = &self.sessions[si];
-        if s.active != id {
-            return;
-        }
-        let f = frame(OUT, data);
-        for c in self.clients.values().filter(|c| c.session == s.id && !c.paused) {
-            c.send(f.clone());
-        }
-    }
-
-    /// Экран окна для клиента. При подключении — ещё и кусок истории, чтобы её можно было пролистать.
-    fn screen(&self, id: u64, with_history: bool) -> Vec<u8> {
-        let Some(w) = self.windows.get(&id) else { return Vec::new() };
-        let scr = w.parser.screen();
-        let mut out = b"\x1b[0m".to_vec();
-        if with_history && !scr.alternate_screen() {
-            let start = w.ring.len().saturating_sub(REPLAY);
-            let mut tail = &w.ring[start..];
-            if start > 0 {
-                if let Some(p) = tail.iter().position(|&b| b == b'\n') {
-                    tail = &tail[p + 1..];
+        if let Some(si) = self.session_of_window(id) {
+            if self.sessions[si].active == id {
+                let sid = self.sessions[si].id;
+                for c in self.clients.values_mut().filter(|c| c.session == sid) {
+                    c.dirty = true;
                 }
             }
-            out.extend_from_slice(b"\r\n");
-            out.extend_from_slice(tail);
-            return out;
         }
-        out.extend_from_slice(b"\x1b[?1049l\x1b[H\x1b[2J");
-        if scr.alternate_screen() {
-            out.extend_from_slice(b"\x1b[?1049h");
-        }
-        out.extend_from_slice(scr.state_formatted().as_bytes());
-        out
     }
 
-    fn screen_row(&self, id: u64, row: u16) -> Vec<u8> {
-        let Some(w) = self.windows.get(&id) else { return Vec::new() };
-        let scr = w.parser.screen();
-        let (rows, cols) = scr.size();
-        let row = row.min(rows.get() - 1);
-        let text = scr.rows_formatted(0, cols.get()).nth(row as usize).unwrap_or_default();
-        format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K{text}\x1b8", row + 1).into_bytes()
+    /// Ask for a new frame for every client of the session (`full` = redraw from scratch).
+    fn mark_session(&mut self, sid: u64, full: bool) {
+        for c in self.clients.values_mut().filter(|c| c.session == sid) {
+            c.dirty = true;
+            c.full |= full;
+        }
+    }
+
+    /// tmux-style status line: `[session] 0:api* 1:worker-` … `"host" 22:53 17-Dec-26`.
+    fn status_line(&self, si: usize, cols: usize) -> String {
+        let s = &self.sessions[si];
+        let mut left = format!("[{}] ", s.name);
+        for (i, id) in s.windows.iter().enumerate() {
+            let name = self.windows.get(id).map(|w| w.name.as_str()).unwrap_or("?");
+            let mark = if *id == s.active { "*" } else if Some(*id) == s.last { "-" } else { " " };
+            left += &format!("{i}:{name}{mark} ");
+        }
+        let right = format!("\"{}\" {}", self.host, now("%H:%M %d-%b-%y"));
+        let (ln, rn) = (left.chars().count(), right.chars().count());
+        let line = if ln + rn + 1 <= cols {
+            format!("{left}{}{right}", " ".repeat(cols - ln - rn))
+        } else {
+            let t: String = left.chars().take(cols).collect();
+            let n = t.chars().count();
+            t + &" ".repeat(cols - n)
+        };
+        line
+    }
+
+    /// Build and send frames to clients that need one. Runs every ~16 ms.
+    fn render(&mut self) {
+        let ids: Vec<u64> = self.clients.keys().copied().collect();
+        for cid in ids {
+            let c = &self.clients[&cid];
+            if c.paused || c.queued.load(Ordering::Relaxed) > BACKPRESSURE {
+                continue;
+            }
+            let Some(si) = self.session_idx(c.session) else { continue };
+            let s = &self.sessions[si];
+            let Some(w) = self.windows.get(&s.active) else { continue };
+            let scr = w.parser.screen();
+            let status = self.status_line(si, s.cols as usize);
+            let size_changed = c.prev.as_ref().is_some_and(|p| p.size() != scr.size());
+            let full = c.full || c.prev.is_none() || size_changed;
+            if !full && !c.dirty && status == c.last_status {
+                continue;
+            }
+            let mut out = Vec::with_capacity(4096);
+            out.extend_from_slice(b"\x1b[?25l");
+            if full {
+                out.extend_from_slice(b"\x1b[0m\x1b[H\x1b[2J");
+                out.extend_from_slice(scr.state_formatted().as_bytes());
+            } else if c.dirty {
+                out.extend_from_slice(scr.state_diff(c.prev.as_ref().unwrap()).as_bytes());
+            }
+            out.extend_from_slice(format!("\x1b[{};1H\x1b[0;30;42m{status}\x1b[0m", c.rows).as_bytes());
+            out.extend_from_slice(scr.cursor_state_formatted().as_bytes());
+            out.extend_from_slice(scr.attributes_formatted().as_bytes());
+            let prev = (full || c.dirty).then(|| scr.clone());
+            let c = self.clients.get_mut(&cid).unwrap();
+            c.send(frame(OUT, &out));
+            if let Some(p) = prev {
+                c.prev = Some(p);
+            }
+            c.full = false;
+            c.dirty = false;
+            c.last_status = status;
+        }
     }
 
     fn status(&self, si: usize) -> Value {
@@ -330,23 +364,17 @@ impl Server {
         }
     }
 
-    fn redraw_session(&self, si: usize) {
-        let s = &self.sessions[si];
-        let scr = self.screen(s.active, false);
-        for c in self.clients.values().filter(|c| c.session == s.id && !c.paused) {
-            c.send(frame(OUT, &scr));
-        }
-    }
-
     fn resize_session(&mut self, si: usize, rows: u16, cols: u16) {
         let s = &mut self.sessions[si];
         s.rows = rows;
         s.cols = cols;
-        for id in &s.windows {
-            if let Some(w) = self.windows.get_mut(id) {
-                w.resize(rows, cols);
+        let sid = s.id;
+        for id in s.windows.clone() {
+            if let Some(w) = self.windows.get_mut(&id) {
+                w.resize(rows.saturating_sub(1).max(1), cols);
             }
         }
+        self.mark_session(sid, true);
     }
 
     fn select(&mut self, si: usize, id: u64) {
@@ -355,7 +383,8 @@ impl Server {
             s.last = Some(s.active);
             s.active = id;
         }
-        self.redraw_session(si);
+        let sid = s.id;
+        self.mark_session(sid, false);
         self.push_status(si);
     }
 
@@ -386,7 +415,7 @@ impl Server {
                 let _ = c.wait();
             }
         });
-        w.note(&format!("── {} · окно закрыто ──", now("%Y-%m-%d %H:%M:%S")));
+        w.note(&format!("── {} · window closed ──", now("%Y-%m-%d %H:%M:%S")));
         w.log.finish();
         let Some(si) = self.session_of_window(id) else { return };
         let s = &mut self.sessions[si];
@@ -395,16 +424,16 @@ impl Server {
         if s.last == Some(id) {
             s.last = None;
         }
+        let sid = s.id;
         if s.windows.is_empty() {
-            let (sid, name) = (s.id, s.name.clone());
+            let msg = format!("Session \"{}\" closed: no windows left.", s.name);
             self.sessions.remove(si);
-            let msg = format!("Сессия «{name}» закрыта: в ней не осталось окон.");
             self.drop_clients(|c| c.session == sid, &msg);
         } else {
             if s.active == id {
                 s.active = s.last.take().unwrap_or(s.windows[pos.min(s.windows.len() - 1)]);
-                self.redraw_session(si);
             }
+            self.mark_session(sid, false);
             self.push_status(si);
         }
     }
@@ -418,7 +447,7 @@ impl Server {
         }
     }
 
-    /// Раз в секунду: какие команды запущены, где, кто завершился; сохранить состояние.
+    /// Once a second: which commands are running and where, who exited; save state.
     fn refresh(&mut self) {
         let mut dead = Vec::new();
         let mut renamed = Vec::new();
@@ -484,15 +513,15 @@ impl Server {
             if !valid_name(name) || self.find_session(name).is_some() {
                 continue;
             }
-            let sid = self.add_session(name, 40, 160);
+            let sid = self.add_session(name, 41, 160);
             for w in s["windows"].as_array().cloned().unwrap_or_default() {
-                let id = w["id"].as_u64().unwrap_or_else(|| self.next_id);
+                let id = w["id"].as_u64().unwrap_or(self.next_id);
                 self.next_id = self.next_id.max(id + 1);
                 let cmd = w["cmd"].as_str().unwrap_or("").trim().to_string();
                 let r = self.spawn_window(sh, sid, Some(id), w["cwd"].as_str().unwrap_or(""),
                     (!cmd.is_empty()).then_some(cmd), w["name"].as_str().map(String::from));
                 if let Err(e) = r {
-                    eprintln!("tab: не удалось восстановить окно {id} сессии {name}: {e}");
+                    eprintln!("tab: failed to restore window {id} of session {name}: {e}");
                 }
             }
             let si = self.session_idx(sid).unwrap();
@@ -517,37 +546,36 @@ impl Server {
         }
     }
 
-    /// Команды из клиента (после Ctrl+X).
+    /// Commands from the client (after Ctrl+X).
     fn control(&mut self, sh: &Shared, cid: u64, v: &Value) {
         let Some(c) = self.clients.get(&cid) else { return };
         let Some(si) = self.session_idx(c.session) else { return };
         let s = &self.sessions[si];
-        let (active, wins) = (s.active, s.windows.clone());
+        let (sid, active, wins) = (s.id, s.active, s.windows.clone());
         let idx = wins.iter().position(|&x| x == active).unwrap_or(0);
         match v["op"].as_str().unwrap_or("") {
             "new_window" => {
                 let cwd = self.windows.get(&active).map(|w| w.cwd.clone()).unwrap_or_else(home);
-                match self.spawn_window(sh, self.sessions[si].id, None, &cwd, None, None) {
+                match self.spawn_window(sh, sid, None, &cwd, None, None) {
                     Ok(_) => {
-                        self.redraw_session(si);
                         self.push_status(si);
                         self.save_state();
                     }
-                    Err(e) => self.message(cid, &format!("Не удалось создать окно: {e}")),
+                    Err(e) => self.message(cid, &format!("Failed to create window: {e}")),
                 }
             }
             "select" => {
                 let i = v["index"].as_u64().unwrap_or(0) as usize;
                 match wins.get(i) {
                     Some(&id) => self.select(si, id),
-                    None => self.message(cid, &format!("Окна {i} нет")),
+                    None => self.message(cid, &format!("No window {i}")),
                 }
             }
             "next" => self.select(si, wins[(idx + 1) % wins.len()]),
             "prev" => self.select(si, wins[(idx + wins.len() - 1) % wins.len()]),
             "last" => match self.sessions[si].last.filter(|l| wins.contains(l)) {
                 Some(l) => self.select(si, l),
-                None => self.message(cid, "Предыдущего окна нет"),
+                None => self.message(cid, "No previous window"),
             },
             "rename_window" => {
                 let n: String = v["name"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(30).collect();
@@ -561,9 +589,9 @@ impl Server {
             "rename_session" => {
                 let n = v["name"].as_str().unwrap_or("").trim().to_string();
                 if !valid_name(&n) {
-                    self.message(cid, "Имя сессии: буквы, цифры, «-», «_», «.» (до 40 символов)");
+                    self.message(cid, NAME_RULE);
                 } else if self.find_session(&n).is_some_and(|i| i != si) {
-                    self.message(cid, &format!("Сессия «{n}» уже есть"));
+                    self.message(cid, &format!("Session \"{n}\" already exists"));
                 } else {
                     self.sessions[si].name = n;
                     self.push_status(si);
@@ -571,20 +599,14 @@ impl Server {
                 }
             }
             "kill_window" => self.kill_window(active),
-            "redraw" => {
-                let scr = self.screen(active, false);
-                self.clients[&cid].send(frame(OUT, &scr));
-            }
-            "redraw_row" => {
-                let row = self.screen_row(active, v["row"].as_u64().unwrap_or(0) as u16);
-                self.clients[&cid].send(frame(OUT, &row));
-            }
+            "redraw" => self.clients.get_mut(&cid).unwrap().full = true,
+            "redraw_status" => self.clients.get_mut(&cid).unwrap().last_status.clear(),
             "pause" => self.clients.get_mut(&cid).unwrap().paused = true,
             "resume" => {
-                self.clients.get_mut(&cid).unwrap().paused = false;
-                let scr = self.screen(active, false);
-                self.clients[&cid].send(json_frame(STATUS, &self.status(si)));
-                self.clients[&cid].send(frame(OUT, &scr));
+                let c = self.clients.get_mut(&cid).unwrap();
+                c.paused = false;
+                c.full = true;
+                self.push_status(si);
             }
             _ => {}
         }
@@ -620,17 +642,17 @@ fn handle_conn(sh: Shared, stream: UnixStream) {
                     }
                     reply(&mut wr, json!({"ok": true}));
                 }
-                None => reply(&mut wr, json!({"error": format!("сессии «{name}» нет")})),
+                None => reply(&mut wr, json!({"error": format!("no session \"{name}\"")})),
             }
         }
         "new" | "attach" => attach(sh, wr, rd, &req),
-        _ => reply(&mut wr, json!({"error": "неизвестный запрос"})),
+        _ => reply(&mut wr, json!({"error": "unknown request"})),
     }
 }
 
 fn attach(sh: Shared, mut wr: UnixStream, mut rd: UnixStream, req: &Value) {
     let name = req["name"].as_str().unwrap_or("");
-    let rows = req["rows"].as_u64().unwrap_or(40).clamp(2, 1000) as u16;
+    let rows = req["rows"].as_u64().unwrap_or(41).clamp(3, 1000) as u16;
     let cols = req["cols"].as_u64().unwrap_or(160).clamp(10, 1000) as u16;
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let queued = Arc::new(AtomicUsize::new(0));
@@ -639,16 +661,16 @@ fn attach(sh: Shared, mut wr: UnixStream, mut rd: UnixStream, req: &Value) {
         let mut s = lock(&sh);
         let si = if req["op"] == "new" {
             if !valid_name(name) {
-                return reply(&mut wr, json!({"error": "имя сессии: буквы, цифры, «-», «_», «.» (до 40 символов)"}));
+                return reply(&mut wr, json!({"error": NAME_RULE}));
             }
             if s.find_session(name).is_some() {
-                return reply(&mut wr, json!({"error": format!("сессия «{name}» уже есть. Подключиться: tab attach {name}")}));
+                return reply(&mut wr, json!({"error": format!("session \"{name}\" already exists. Attach: tab attach {name}")}));
             }
             let sid = s.add_session(name, rows, cols);
             if let Err(e) = s.spawn_window(&sh, sid, None, req["cwd"].as_str().unwrap_or(""), None, None) {
                 let i = s.session_idx(sid).unwrap();
                 s.sessions.remove(i);
-                return reply(&mut wr, json!({"error": format!("не удалось запустить bash: {e}")}));
+                return reply(&mut wr, json!({"error": format!("failed to start bash: {e}")}));
             }
             s.save_state();
             if req["detached"] == true {
@@ -660,8 +682,8 @@ fn attach(sh: Shared, mut wr: UnixStream, mut rd: UnixStream, req: &Value) {
                 Some(i) => i,
                 None => {
                     let names: Vec<&str> = s.sessions.iter().map(|x| x.name.as_str()).collect();
-                    let hint = if names.is_empty() { "сессий нет. Создать: tab new ИМЯ".to_string() } else { format!("есть: {}", names.join(", ")) };
-                    return reply(&mut wr, json!({"error": format!("сессии «{name}» нет ({hint})")}));
+                    let hint = if names.is_empty() { "no sessions; create one: tab new NAME".to_string() } else { format!("existing: {}", names.join(", ")) };
+                    return reply(&mut wr, json!({"error": format!("no session \"{name}\" ({hint})")}));
                 }
             }
         };
@@ -677,10 +699,12 @@ fn attach(sh: Shared, mut wr: UnixStream, mut rd: UnixStream, req: &Value) {
         reply(&mut wr, json!({"ok": true}));
         cid = s.next_cid;
         s.next_cid += 1;
-        s.resize_session(si, rows, cols);
-        let c = Client { session: s.sessions[si].id, tx, queued: queued.clone(), paused: false };
-        c.send(frame(OUT, &s.screen(s.sessions[si].active, true)));
+        let c = Client {
+            session: s.sessions[si].id, tx, queued: queued.clone(), paused: false, rows,
+            full: true, dirty: true, prev: None, last_status: String::new(),
+        };
         s.clients.insert(cid, c);
+        s.resize_session(si, rows, cols);
         s.push_status(si);
     }
     thread::spawn(move || {
@@ -706,10 +730,13 @@ fn attach(sh: Shared, mut wr: UnixStream, mut rd: UnixStream, req: &Value) {
             }
             RESIZE => {
                 let v: Value = serde_json::from_slice(&data).unwrap_or_default();
-                let (r, c) = (v[0].as_u64().unwrap_or(40) as u16, v[1].as_u64().unwrap_or(160) as u16);
+                let (r, c) = (v[0].as_u64().unwrap_or(41) as u16, v[1].as_u64().unwrap_or(160) as u16);
                 let mut s = lock(&sh);
+                if let Some(cl) = s.clients.get_mut(&cid) {
+                    cl.rows = r.clamp(3, 1000);
+                }
                 if let Some(si) = s.clients.get(&cid).and_then(|c| s.session_idx(c.session)) {
-                    s.resize_session(si, r.clamp(2, 1000), c.clamp(10, 1000));
+                    s.resize_session(si, r.clamp(3, 1000), c.clamp(10, 1000));
                 }
             }
             CTRL => {
@@ -741,18 +768,18 @@ fn system_lang() -> String {
 pub fn run() -> i32 {
     let _ = fs::create_dir_all(windows_dir());
     let Ok(lockf) = File::create(base().join("server.lock")) else {
-        eprintln!("tab: нет доступа к {}", base().display());
+        eprintln!("tab: cannot write to {}", base().display());
         return 1;
     };
     if unsafe { libc::flock(lockf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        eprintln!("tab: сервер уже запущен");
+        eprintln!("tab: server is already running");
         return 1;
     }
     if std::env::var_os("LANG").is_none() {
         std::env::set_var("LANG", system_lang());
     }
     if let Err(e) = fs::write(rcfile(), BASHRC) {
-        eprintln!("tab: не удалось записать {}: {e}", rcfile().display());
+        eprintln!("tab: failed to write {}: {e}", rcfile().display());
         return 1;
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -761,9 +788,10 @@ pub fn run() -> i32 {
     }
     let _ = signal_hook::flag::register(libc::SIGHUP, Arc::new(AtomicBool::new(false)));
 
+    let host = read_text(Path::new("/proc/sys/kernel/hostname")).trim().to_string();
     let sh: Shared = Arc::new(Mutex::new(Server {
         sessions: vec![], windows: HashMap::new(), clients: HashMap::new(), next_id: 1, next_sid: 1, next_cid: 1,
-        frozen: false, last_state: String::new(), stop: stop.clone(),
+        frozen: false, last_state: String::new(), stop: stop.clone(), host,
     }));
     {
         let mut s = lock(&sh);
@@ -774,7 +802,7 @@ pub fn run() -> i32 {
     let listener = match UnixListener::bind(sock()) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("tab: не удалось открыть {}: {e}", sock().display());
+            eprintln!("tab: failed to open {}: {e}", sock().display());
             return 1;
         }
     };
@@ -790,19 +818,21 @@ pub fn run() -> i32 {
     }
     let mut last = Instant::now();
     while !stop.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(FRAME);
+        let mut s = lock(&sh);
+        s.render();
         if last.elapsed() >= Duration::from_secs(1) {
-            lock(&sh).refresh();
+            s.refresh();
             last = Instant::now();
         }
     }
 
-    // Остановка (перезагрузка): сначала фиксируем, что было запущено, и больше состояние не трогаем.
+    // Shutdown (reboot): first record what was running, then never touch the state again.
     {
         let mut s = lock(&sh);
         s.refresh();
         s.frozen = true;
-        s.drop_clients(|_| true, "Сервер tab остановлен (перезагрузка?). После запуска все сессии и работавшие команды поднимутся сами.");
+        s.drop_clients(|_| true, "tab server stopped (reboot?). Sessions and running commands come back when it starts again.");
         for w in s.windows.values() {
             signal_session(w.pid, libc::SIGHUP);
         }
@@ -819,7 +849,7 @@ pub fn run() -> i32 {
     for w in lock(&sh).windows.values() {
         signal_session(w.pid, libc::SIGKILL);
     }
-    thread::sleep(Duration::from_millis(200)); // дать клиентам получить сообщение
+    thread::sleep(Duration::from_millis(200)); // let clients receive the message
     let _ = fs::remove_file(sock());
     0
 }

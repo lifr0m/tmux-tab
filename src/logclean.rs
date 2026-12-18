@@ -1,10 +1,10 @@
-//! Лог окна на диске: обычный текст без служебных escape-кодов (цвета остаются),
-//! прогресс-бары схлопываются до последнего состояния строки.
+//! Window log on disk: plain text without terminal control codes (colors are kept);
+//! progress bars collapse to the final state of the line.
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const LOG_MAX: u64 = 256 << 20; // после этого лог переезжает в log.1
+const LOG_MAX: u64 = 256 << 20; // beyond this, log is renamed to log.1
 
 pub struct LogWriter {
     path: PathBuf,
@@ -75,9 +75,9 @@ pub fn clean_line(line: &[u8]) -> Vec<u8> {
                 i = skip_escape(line, i, &mut out);
                 continue;
             }
-            b'\r' => out.clear(), // возврат каретки: строку перерисовали заново
+            b'\r' => out.clear(), // carriage return: the line was redrawn
             0x08 => {
-                // backspace: убрать последний символ (UTF-8)
+                // backspace: drop the last character (UTF-8)
                 while let Some(b) = out.pop() {
                     if b & 0xC0 != 0x80 {
                         break;
@@ -93,7 +93,7 @@ pub fn clean_line(line: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Пропустить escape-последовательность, начинающуюся в `i`; цветовые (SGR) — сохранить.
+/// Skip the escape sequence starting at `i`; keep color (SGR) sequences.
 fn skip_escape(l: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
     let n = l.len();
     let mut j = i + 1;
@@ -143,7 +143,7 @@ fn skip_escape(l: &[u8], i: usize, out: &mut Vec<u8>) -> usize {
     }
 }
 
-/// Убрать цветовые коды — для сохранения лога в файл.
+/// Remove color codes, for saving a log to a file.
 pub fn strip_sgr(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
